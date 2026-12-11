@@ -10,6 +10,8 @@ dependencies = [
     "uvicorn[standard]>=0.30,<1",
     "httpx>=0.27,<1",
     "sentry-sdk>=2.72,<3",
+    # Shared service-token client (ServiceTokenSource), pinned below to one commit.
+    "platform-backend-core>=0.1.0,<0.2",
 ]
 
 [project.optional-dependencies]
@@ -67,3 +69,11 @@ disallow_untyped_defs = true
 disallow_incomplete_defs = true
 no_implicit_reexport = true
 warn_return_any = true
+
+# platform-backend-core ships no py.typed marker yet.
+[[tool.mypy.overrides]]
+module = ["platform_backend_core", "platform_backend_core.*"]
+ignore_missing_imports = true
+
+[tool.uv.sources]
+platform-backend-core = { git = "https://github.com/bookchaowalit-backend/platform-backend-core.git", rev = "e9c6737458d5d79c278fd2806c16da8336e88244" }

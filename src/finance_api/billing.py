@@ -20,21 +20,20 @@ from urllib.parse import urlsplit
 
 import httpx
 import jwt
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
+from platform_backend_core import ServiceTokenError, ServiceTokenSource
 
 log = logging.getLogger("finance_api")
 
 SERVICE = "finance-pass"
 DAYS_PER_UNIT = 30
 SCOPES = "credits:spend-any credits:admin credits:topup"
-ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
 MODES = ("off", "shadow", "enforce")
 CACHE_SECONDS = 60.0  # a current pass
 INACTIVE_CACHE_SECONDS = 5.0  # no pass: short, so a purchase elsewhere shows at once
 UNKNOWN_CACHE_SECONDS = 15.0  # credits down: don't wait on it for every view
 HOLDS_PAGE = 100
 TIMEOUT = 10.0
+MAX_TOKEN_BYTES = 64 * 1024
 
 
 class Unavailable(Exception):
@@ -101,7 +100,13 @@ def pass_state(captured: list[Any]) -> PassState:
 
 
 class ServiceToken:
-    """identity ``client_credentials`` + ``private_key_jwt``; one token reused until a minute before expiry."""
+    """Service token for credits-api, from platform-backend-core's shared ``ServiceTokenSource``.
+
+    The shared class signs the ``private_key_jwt`` assertion, caches the token and renews it a
+    minute before it expires. It blocks, so it runs in a worker thread. This wrapper keeps
+    finance-api's rules: requests go through ``transport`` (no redirects), a token for another
+    workspace is refused, and every failure is ``Unavailable``.
+    """
 
     def __init__(
         self,
@@ -111,80 +116,69 @@ class ServiceToken:
         workspace: uuid.UUID,
         *,
         audience: str = "credits-api",
-        transport: httpx.AsyncBaseTransport | None = None,
+        transport: httpx.BaseTransport | None = None,
     ) -> None:
         self.issuer = _https(issuer, "identity issuer")
         self.client_id, self.workspace, self.audience = client_id, workspace, audience
-        try:
-            key = serialization.load_pem_private_key(
-                private_key_pem.encode(), password=None
-            )
-        except (ValueError, TypeError) as exc:
-            raise ValueError("the service key is not a PEM private key") from exc
-        if not isinstance(key, rsa.RSAPrivateKey) or key.key_size < 2048:
-            raise ValueError("the service key must be RSA, at least 2048 bits")
-        self._key = key
         self.transport = transport
+        # ValueError for a bad key or settings, without the key in the message.
+        self._source = ServiceTokenSource(
+            token_url=f"{self.issuer}/v1/token",
+            client_id=client_id,
+            private_key_pem=private_key_pem,
+            audience=audience,
+            scope=SCOPES,
+            refresh_margin=60,
+            post=self._post,
+        )
         self._lock = asyncio.Lock()
-        self._token: str | None = None
-        self._expires_at = 0.0
 
     def __repr__(self) -> str:
         return f"ServiceToken(issuer={self.issuer!r}, client_id={self.client_id!r})"
 
-    def _assertion(self) -> str:
-        now = int(time.time())
-        claims = {
-            "iss": self.client_id,
-            "sub": self.client_id,
-            "aud": f"{self.issuer}/v1/token",
-            "iat": now,
-            "exp": now + 120,
-            "jti": str(uuid.uuid4()),
+    def _post(self, url: str, form: bytes, timeout: float) -> tuple[int, bytes]:
+        """Transport for the shared class: no redirects, at most MAX_TOKEN_BYTES (+1 to detect more)."""
+        headers = {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
         }
-        return jwt.encode(claims, self._key, algorithm="RS256")
+        try:
+            with (
+                httpx.Client(
+                    transport=self.transport, timeout=timeout, follow_redirects=False
+                ) as http,
+                http.stream("POST", url, content=form, headers=headers) as response,
+            ):
+                body = b""
+                for chunk in response.iter_bytes():
+                    body += chunk
+                    if len(body) > MAX_TOKEN_BYTES:
+                        break
+                return response.status_code, body[: MAX_TOKEN_BYTES + 1]
+        except httpx.HTTPError:
+            raise OSError("identity unreachable") from None
 
     def invalidate(self) -> None:
-        self._token, self._expires_at = None, 0.0
+        self._source.invalidate()
 
     async def token(self) -> str:
         async with self._lock:
-            if self._token is not None and time.time() < self._expires_at - 60:
-                return self._token
             try:
-                async with httpx.AsyncClient(
-                    transport=self.transport, timeout=TIMEOUT, follow_redirects=False
-                ) as http:
-                    response = await http.post(
-                        f"{self.issuer}/v1/token",
-                        data={
-                            "grant_type": "client_credentials",
-                            "client_assertion_type": ASSERTION_TYPE,
-                            "client_assertion": self._assertion(),
-                            "audience": self.audience,
-                            "scope": SCOPES,
-                            "client_id": self.client_id,
-                        },
-                    )
-            except httpx.HTTPError as exc:
-                raise Unavailable("identity unreachable") from exc
-            if response.status_code != 200:
-                raise Unavailable(f"service token refused ({response.status_code})")
+                authorization: str = await asyncio.to_thread(self._source.authorization)
+            except ServiceTokenError as exc:
+                raise Unavailable(f"service token: {exc}") from None
+            token = authorization.removeprefix("Bearer ")
             try:
-                body = response.json()
-                token, expires_in = body["access_token"], body["expires_in"]
                 ws = jwt.decode(token, options={"verify_signature": False}).get("ws")
-            except (ValueError, KeyError, TypeError, jwt.PyJWTError) as exc:
-                raise Unavailable("malformed service token") from exc
-            if (
-                not isinstance(token, str)
-                or type(expires_in) is not int
-                or expires_in <= 0
-            ):
-                raise Unavailable("malformed service token")
+            except jwt.PyJWTError:
+                ws = None
             if ws != str(self.workspace):
-                raise Unavailable("service token for another workspace")
-            self._token, self._expires_at = token, time.time() + expires_in
+                self._source.invalidate()
+                raise Unavailable(
+                    "malformed service token"
+                    if ws is None
+                    else "service token for another workspace"
+                )
             return token
 
 
