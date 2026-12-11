@@ -74,7 +74,10 @@ class Fake:
                 "fake-identity-signing-key-for-tests-0123456789",
                 algorithm="HS256",
             )
-            return httpx.Response(200, json={"access_token": tok, "expires_in": 600})
+            return httpx.Response(
+                200,
+                json={"access_token": tok, "token_type": "Bearer", "expires_in": 600},
+            )
         assert request.headers["authorization"].startswith("Bearer ")
         path = request.url.path
         body = json.loads(request.content) if request.content else {}
@@ -411,6 +414,56 @@ def test_the_service_token_is_reused(fake):
     client.get("/v1/billing", headers=headers)
     client.post("/v1/billing/pass", headers=headers | key(), json={"months": 1})
     assert fake.token_requests == 1
+
+
+def test_a_token_for_another_workspace_is_refused_and_dropped():
+    import asyncio
+
+    from finance_api.billing import Unavailable
+
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        tok = jwt.encode(
+            {"ws": str(uuid.uuid4()), "exp": int(time.time()) + 600},
+            "fake-identity-signing-key-for-tests-0123456789",
+            algorithm="HS256",
+        )
+        return httpx.Response(
+            200, json={"access_token": tok, "token_type": "Bearer", "expires_in": 600}
+        )
+
+    tokens = ServiceToken(
+        IDENTITY,
+        "finance-api",
+        SERVICE_KEY,
+        SELLER,
+        transport=httpx.MockTransport(handler),
+    )
+    for _ in range(2):
+        with pytest.raises(Unavailable, match="another workspace"):
+            asyncio.run(tokens.token())
+    assert len(calls) == 2  # dropped, so the next call asks identity again
+
+
+def test_identity_redirects_are_not_followed():
+    import asyncio
+
+    from finance_api.billing import Unavailable
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": "https://elsewhere.example/"})
+
+    tokens = ServiceToken(
+        IDENTITY,
+        "finance-api",
+        SERVICE_KEY,
+        SELLER,
+        transport=httpx.MockTransport(handler),
+    )
+    with pytest.raises(Unavailable, match="HTTP 302"):
+        asyncio.run(tokens.token())
 
 
 def test_configuration():
